@@ -1,0 +1,103 @@
+name: Fetch amonet crown package
+
+on:
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install argon2
+        run: pip install argon2-cffi
+
+      - name: Fetch with Bunny Shield PoW solve
+        run: |
+          cat > fetch.py << 'PYEOF'
+          import re, os, subprocess, hashlib, time
+          from argon2.low_level import hash_secret_raw, Type
+
+          ATTACH = "https://xdaforums.com/attachments/amonet-crown-v2-0-2-zip.6404630/?hash=06022a3033a47fc6c100aad61f8bf9cf"
+          VERIFY = "https://xdaforums.com/.bunny-shield/verify-pow"
+          OUT = "amonet-crown-v2.0.2.zip"
+          EXPECT = "45dd602d5ace0cbf477b3a955f4e74bdf471fb792476ad482b7640fee250742a"
+          UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          JAR = "cookies.txt"
+
+          def curl(url, extra=None, timeout=180):
+              cmd = ["curl", "-sL", "--max-time", str(timeout), "-A", UA,
+                     "-c", JAR, "-b", JAR,
+                     "-H", "Accept-Language: en-US,en;q=0.9"]
+              if extra:
+                  cmd += extra
+              cmd += [url]
+              r = subprocess.run(cmd, capture_output=True, timeout=timeout + 10)
+              return r.stdout
+
+          def solve(pw):
+              parts = pw.split("#")
+              uk, ch = parts[0], parts[1]
+              for i in range(2_000_000):
+                  h = hash_secret_raw((ch + str(i)).encode(), uk.encode(),
+                                      2, 512, 1, 32, Type.ID).hex()
+                  if h.startswith("0") and (int(h[1], 16) & 0x1F) == 0:
+                      print(f"[POW] solved i={i}", flush=True)
+                      return i
+              raise RuntimeError("PoW unsolved")
+
+          def sha_ok(path):
+              return os.path.exists(path) and hashlib.sha256(
+                  open(path, "rb").read()).hexdigest() == EXPECT
+
+          for attempt in range(1, 6):
+              print(f"[*] attempt {attempt}", flush=True)
+              if os.path.exists(JAR):
+                  os.remove(JAR)
+              data = curl(ATTACH, timeout=60)
+              print(f"[GET] len={len(data)} head={data[:8]!r}", flush=True)
+              if data[:2] == b"PK":
+                  open(OUT, "wb").write(data)
+                  if sha_ok(OUT):
+                      print("[OK] direct ZIP, sha256 verified", flush=True)
+                      break
+              m = re.search(rb'data-pow="([^"]+)"', data)
+              if not m:
+                  print("[!] no data-pow (hard block or unexpected), retry", flush=True)
+                  time.sleep(2)
+                  continue
+              pw = m.group(1).decode()
+              ans = solve(pw)
+              vr = curl(VERIFY, extra=[
+                  "-X", "POST",
+                  "-H", "Content-Type: application/json",
+                  "-H", f"BunnyShield-Challenge-Response: {pw}#{ans}",
+                  "-H", f"Referer: {ATTACH}",
+                  "-w", "\nHTTP:%{http_code}"], timeout=60)
+              print(f"[VERIFY] tail={vr[-40:]!r}", flush=True)
+              print(f"[COOKIE] {open(JAR).read()[:200] if os.path.exists(JAR) else 'none'}", flush=True)
+              dl = curl(ATTACH, extra=["-o", OUT, "-w", "\nHTTP:%{http_code}"], timeout=300)
+              sz = os.path.getsize(OUT) if os.path.exists(OUT) else 0
+              print(f"[DL] size={sz} code={dl[-10:]!r} sha_ok={sha_ok(OUT)}", flush=True)
+              if sha_ok(OUT):
+                  print("[OK] sha256 verified", flush=True)
+                  break
+          else:
+              raise SystemExit("[FAIL] could not fetch valid package")
+
+          print("=== FINAL ===", flush=True)
+          print(f"size={os.path.getsize(OUT)}", flush=True)
+          print(hashlib.sha256(open(OUT, "rb").read()).hexdigest(), flush=True)
+          PYEOF
+          python fetch.py
+
+      - name: Upload as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: amonet-crown-v2.0.2
+          path: amonet-crown-v2.0.2.zip
+          if-no-files-found: error
+          retention-days: 30
